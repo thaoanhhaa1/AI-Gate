@@ -355,8 +355,9 @@ class ShimHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         self._proxy()
 
-    def _proxy(self) -> None:
-        body = self._read_body()
+    def _proxy(self, body: Optional[bytes] = None) -> None:
+        if body is None:
+            body = self._read_body()
         url = f"{self.upstream}{self.path}"
         headers = {
             k: v
@@ -424,6 +425,11 @@ class ShimHandler(BaseHTTPRequestHandler):
             body = {}
 
         model = str(body.get("model") or "my-combo")
+        if model.rsplit("/", 1)[-1].strip().lower() == "gpt-6.2-sol":
+            log(f"responses passthrough model={model}")
+            self._proxy(raw)
+            return
+
         want_stream = bool(body["stream"]) if "stream" in body else True
         messages = input_to_messages(body)
         chat_body: dict[str, Any] = {
