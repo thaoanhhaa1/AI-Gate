@@ -26,6 +26,9 @@ A native macOS AI infrastructure control center.
 ## Runtime
 - AI Stack manages 9Router on `127.0.0.1:20128`.
 - The current local AgentRouter proxy is managed on `127.0.0.1:8318`.
+- The Xingchi compatibility proxy is managed on `127.0.0.1:8320` and forwards
+  OpenAI-compatible requests to `https://api.xingchiapi.com` without changing
+  the request body or injecting a system prompt.
 - Cursor Bridge uses Tailscale Funnel to expose 9Router as a stable public HTTPS URL for Cursor (localhost is blocked by Cursor cloud).
 - Auto-heal Funnel restores the public URL when Tailscale reconnects or Funnel drops, if the user previously Enabled Bridge.
 - Auto-healing checks services periodically.

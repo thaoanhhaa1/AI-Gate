@@ -1,7 +1,7 @@
 #!/bin/zsh
 # ============================================================
 # AI STACK v2.3 - ONE CLICK START + TERMINAL MANAGER
-# Node 20.20.2 | 9Router 0.5.55 | AgentRouter Proxy :8318
+# Node 20.20.2 | 9Router 0.5.55 | AgentRouter :8318 | Xingchi :8320
 #
 # IMPORTANT:
 # - This is a SINGLE file. No start-ai.sh is required.
@@ -24,6 +24,8 @@ PROXY_BIN="$PROXY_DIR/agentrouter-proxy"
 LOG_DIR="$APP_DIR/logs"
 
 PROXY_PORT=8318
+XINGCHI_PROXY_PORT=8320
+XINGCHI_TARGET_HOST="api.xingchiapi.com"
 ROUTER_PORT=20128
 # Cursor Agent uses /v1/responses; 9Router often returns empty output there.
 # Funnel points at this shim; Codex stays on ROUTER_PORT (chat/completions).
@@ -32,6 +34,7 @@ NODE_REQUIRED="20.20.2"
 NINE_REQUIRED="0.5.55"
 
 PROXY_LOG="$LOG_DIR/agentrouter-proxy.log"
+XINGCHI_PROXY_LOG="$LOG_DIR/xingchi-proxy.log"
 ROUTER_LOG="$LOG_DIR/9router.log"
 CURSOR_SHIM_LOG="$LOG_DIR/cursor-responses-shim.log"
 BRIDGE_DIR="$APP_DIR/cursor-bridge"
@@ -293,7 +296,7 @@ banner() {
     logo
     print ""
     hr
-    print "  ${B}${W}AI STACK${R} ${DIM}v2.3  •  macOS  •  9Router + AgentRouter Proxy${R}"
+    print "  ${B}${W}AI STACK${R} ${DIM}v2.3  •  macOS  •  9Router + AgentRouter + Xingchi${R}"
     hr
     print ""
 }
@@ -681,6 +684,43 @@ start_proxy() {
     return 1
 }
 
+start_xingchi_proxy() {
+    section "XINGCHI COMPATIBILITY PROXY :$XINGCHI_PROXY_PORT"
+
+    if listening "$XINGCHI_PROXY_PORT"; then
+        if http_ok "http://127.0.0.1:$XINGCHI_PROXY_PORT/health"; then
+            ok "Xingchi proxy đang chạy và health = OK"
+            return 0
+        fi
+        warn "Port :$XINGCHI_PROXY_PORT đang được process khác sử dụng."
+        warn "Không tự kill process để tránh ghi đè cấu hình."
+        return 1
+    fi
+
+    info "Starting Xingchi compatibility proxy..."
+    nohup env \
+        LISTEN_ADDRESS=127.0.0.1 \
+        LISTEN_PORT="$XINGCHI_PROXY_PORT" \
+        TARGET_PROTOCOL=https \
+        TARGET_HOST="$XINGCHI_TARGET_HOST" \
+        TARGET_PORT=443 \
+        SPOOF_PROFILE=opencode \
+        INJECT_SYSTEM_PROMPT= \
+        AR_API_KEY= \
+        MODELS_CSV="gpt-6.1-sol" \
+        "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
+    local pid=$!
+
+    if wait_http "http://127.0.0.1:$XINGCHI_PROXY_PORT/health" 20; then
+        ok "Xingchi proxy READY (PID $pid)"
+        return 0
+    fi
+
+    fail "Xingchi proxy không READY."
+    show_tail "$XINGCHI_PROXY_LOG" 50
+    return 1
+}
+
 # ============================================================
 # START 9ROUTER
 # ============================================================
@@ -762,11 +802,17 @@ service_state() {
 }
 
 status_compact() {
-    local proxy_state router_state
+    local proxy_state xingchi_state router_state
     if listening "$PROXY_PORT" && http_ok "http://127.0.0.1:$PROXY_PORT/health"; then
         proxy_state="${G}${B}● READY${R}"
     else
         proxy_state="${E}${B}● DOWN${R}"
+    fi
+
+    if listening "$XINGCHI_PROXY_PORT" && http_ok "http://127.0.0.1:$XINGCHI_PROXY_PORT/health"; then
+        xingchi_state="${G}${B}● READY${R}"
+    else
+        xingchi_state="${E}${B}● DOWN${R}"
     fi
 
     if listening "$ROUTER_PORT" && http_ok "http://127.0.0.1:$ROUTER_PORT/dashboard"; then
@@ -779,6 +825,9 @@ status_compact() {
     print ""
     print "  ${C}AgentRouter Proxy${R}"
     print "    http://127.0.0.1:$PROXY_PORT/health    ${proxy_state}"
+    print ""
+    print "  ${C}Xingchi Compatibility Proxy${R}"
+    print "    http://127.0.0.1:$XINGCHI_PROXY_PORT/health    ${xingchi_state}"
     print ""
     print "  ${C}9Router Dashboard${R}"
     print "    http://127.0.0.1:$ROUTER_PORT/dashboard    ${router_state}"
@@ -823,6 +872,17 @@ check_proxy_health() {
     return 1
 }
 
+check_xingchi_proxy_health() {
+    local code
+    code="$(http_code "http://127.0.0.1:$XINGCHI_PROXY_PORT/health")"
+    if [[ "$code" == "200" ]]; then
+        ok "Xingchi Proxy /health → HTTP $code"
+        return 0
+    fi
+    fail "Xingchi Proxy /health → HTTP $code"
+    return 1
+}
+
 check_router_health() {
     local code
     code="$(http_code "http://127.0.0.1:$ROUTER_PORT/dashboard")"
@@ -860,13 +920,20 @@ diagnostics() {
     print "  ${DIM}Kiểm tra: localhost → Proxy → 9Router → Model${R}"
     print ""
 
-    local proxy_ok=0 router_ok=0 model_ok=0
+    local proxy_ok=0 xingchi_ok=0 router_ok=0 model_ok=0
 
     if listening "$PROXY_PORT"; then
         ok "Port :$PROXY_PORT đang LISTEN"
         check_proxy_health && proxy_ok=1
     else
         fail "Port :$PROXY_PORT không LISTEN"
+    fi
+
+    if listening "$XINGCHI_PROXY_PORT"; then
+        ok "Port :$XINGCHI_PROXY_PORT đang LISTEN"
+        check_xingchi_proxy_health && xingchi_ok=1
+    else
+        fail "Port :$XINGCHI_PROXY_PORT không LISTEN"
     fi
 
     print ""
@@ -889,10 +956,10 @@ diagnostics() {
     print ""
     hr
 
-    if (( proxy_ok && router_ok && model_ok )); then
+    if (( proxy_ok && xingchi_ok && router_ok && model_ok )); then
         print "  ${G}${B}✓ DIAGNOSTICS: HEALTHY${R}"
         print "  ${DIM}Các thành phần local đang phản hồi bình thường.${R}"
-    elif (( proxy_ok && router_ok )); then
+    elif (( proxy_ok && xingchi_ok && router_ok )); then
         print "  ${Y}${B}⚠ DIAGNOSTICS: PARTIAL${R}"
         print "  ${DIM}Proxy và 9Router hoạt động; nếu request lỗi hãy kiểm tra upstream/API key.${R}"
     else
@@ -903,6 +970,7 @@ diagnostics() {
     print ""
     print "  ${DIM}Logs:${R}"
     print "    Proxy   $PROXY_LOG"
+    print "    Xingchi $XINGCHI_PROXY_LOG"
     print "    9Router $ROUTER_LOG"
     if (( interactive )); then pause; fi
 }
@@ -1368,6 +1436,10 @@ proxy_healthy_quiet() {
     listening "$PROXY_PORT" && http_ok "http://127.0.0.1:$PROXY_PORT/health"
 }
 
+xingchi_proxy_healthy_quiet() {
+    listening "$XINGCHI_PROXY_PORT" && http_ok "http://127.0.0.1:$XINGCHI_PROXY_PORT/health"
+}
+
 router_healthy_quiet() {
     listening "$ROUTER_PORT" && http_ok "http://127.0.0.1:$ROUTER_PORT/dashboard"
 }
@@ -1380,6 +1452,26 @@ start_proxy_quiet() {
 
     nohup "$PROXY_BIN" >>"$PROXY_LOG" 2>&1 </dev/null &
     wait_http "http://127.0.0.1:$PROXY_PORT/health" 10
+}
+
+start_xingchi_proxy_quiet() {
+    if xingchi_proxy_healthy_quiet; then return 0; fi
+    # Never kill a process that happens to own our port.
+    if listening "$XINGCHI_PROXY_PORT"; then return 1; fi
+    [[ -x "$PROXY_BIN" ]] || return 1
+
+    nohup env \
+        LISTEN_ADDRESS=127.0.0.1 \
+        LISTEN_PORT="$XINGCHI_PROXY_PORT" \
+        TARGET_PROTOCOL=https \
+        TARGET_HOST="$XINGCHI_TARGET_HOST" \
+        TARGET_PORT=443 \
+        SPOOF_PROFILE=opencode \
+        INJECT_SYSTEM_PROMPT= \
+        AR_API_KEY= \
+        MODELS_CSV="gpt-6.1-sol" \
+        "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
+    wait_http "http://127.0.0.1:$XINGCHI_PROXY_PORT/health" 10
 }
 
 start_router_quiet() {
@@ -1404,6 +1496,10 @@ autoheal_loop() {
     while true; do
         if ! proxy_healthy_quiet; then
             start_proxy_quiet >/dev/null 2>&1 || true
+        fi
+
+        if ! xingchi_proxy_healthy_quiet; then
+            start_xingchi_proxy_quiet >/dev/null 2>&1 || true
         fi
 
         if ! router_healthy_quiet; then
@@ -1506,10 +1602,11 @@ stop_all() {
     pkill -9 -f "9router" 2>/dev/null || true
     stop_port_force "$CURSOR_SHIM_PORT" "Cursor Responses Shim"
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy"
+    stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy"
     stop_port_force "$ROUTER_PORT" "9Router"
 
     print ""
-    if ! listening "$PROXY_PORT" && ! listening "$ROUTER_PORT" && ! listening "$CURSOR_SHIM_PORT"; then
+    if ! listening "$PROXY_PORT" && ! listening "$XINGCHI_PROXY_PORT" && ! listening "$ROUTER_PORT" && ! listening "$CURSOR_SHIM_PORT"; then
         ok "AI Stack đã STOP hoàn toàn."
     else
         warn "Vẫn còn process trên một trong các port."
@@ -1521,6 +1618,7 @@ restart_all() {
     stop_all
     sleep 1
     start_proxy
+    start_xingchi_proxy
     start_router
     start_autoheal
     bridge_autoheal_tick >/dev/null 2>&1 || true
@@ -1558,6 +1656,7 @@ menu() {
                 banner
                 section "START / REPAIR"
                 start_proxy
+                start_xingchi_proxy
                 start_router
                 start_autoheal
                 print ""
@@ -1608,6 +1707,7 @@ if [[ "${1:-}" == "--start" ]]; then
     trap - EXIT
     bootstrap || exit 1
     start_proxy >/dev/null 2>&1 || true
+    start_xingchi_proxy >/dev/null 2>&1 || true
     start_router >/dev/null 2>&1 || true
     start_autoheal >/dev/null 2>&1 || true
     exit 0
@@ -1620,6 +1720,7 @@ if [[ "${1:-}" == "--restart" ]]; then
     sleep 1
     bootstrap || exit 1
     start_proxy >/dev/null 2>&1 || true
+    start_xingchi_proxy >/dev/null 2>&1 || true
     start_router >/dev/null 2>&1 || true
     start_autoheal >/dev/null 2>&1 || true
     exit 0
@@ -1643,6 +1744,7 @@ if [[ "${1:-}" == "--shutdown" ]]; then
     pkill -9 -f "next-server" 2>/dev/null || true
     stop_port_force "$CURSOR_SHIM_PORT" "Cursor Responses Shim" >/dev/null 2>&1 || true
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
+    stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
     stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
     # Final Funnel/Serve sweep in case Tailscale raced.
     if ts="$(find_tailscale 2>/dev/null)"; then
@@ -1851,6 +1953,7 @@ if [[ "${1:-}" == "--background" ]]; then
         # Background died (Quit/Stop already ran --shutdown). Sweep Funnel + ports.
         stop_bridge_runtime >/dev/null 2>&1 || true
         stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
+        stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
         stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
         exit 0
     }
@@ -1858,6 +1961,7 @@ if [[ "${1:-}" == "--background" ]]; then
 
     bootstrap || exit 1
     start_proxy >/dev/null 2>&1 || true
+    start_xingchi_proxy >/dev/null 2>&1 || true
     start_router >/dev/null 2>&1 || true
     start_autoheal >/dev/null 2>&1 || true
     # If user previously Enabled Bridge, restore Funnel on launch.
@@ -1872,7 +1976,7 @@ fi
 # ============================================================
 # MAIN
 # ============================================================
-# If this .command is terminated unexpectedly, clean up the two AI Stack
+# If this .command is terminated unexpectedly, clean up the AI Stack
 # ports as well. This prevents orphaned nohup services after closing the window.
 cleanup_on_exit() {
     local code=$?
@@ -1884,6 +1988,7 @@ cleanup_on_exit() {
     pkill -9 -f "9router" 2>/dev/null || true
     stop_port_force "$CURSOR_SHIM_PORT" "Cursor Responses Shim" >/dev/null 2>&1 || true
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
+    stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
     stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
     exit "$code"
 }
@@ -1902,13 +2007,16 @@ bootstrap || {
 start_proxy
 proxy_result=$?
 
+start_xingchi_proxy
+xingchi_result=$?
+
 start_router
 router_result=$?
 
 start_autoheal
 
 print ""
-if (( proxy_result == 0 && router_result == 0 )); then
+if (( proxy_result == 0 && xingchi_result == 0 && router_result == 0 )); then
     print "${G}${B}╔══════════════════════════════════════════════╗${R}"
     print "${G}${B}║                 AI READY                    ║${R}"
     print "${G}${B}╚══════════════════════════════════════════════╝${R}"
@@ -1922,7 +2030,7 @@ else
 fi
 
 banner
-if (( proxy_result == 0 && router_result == 0 )); then
+if (( proxy_result == 0 && xingchi_result == 0 && router_result == 0 )); then
     print "  ${G}${B}● AI STACK READY${R}"
     print ""
     status_compact

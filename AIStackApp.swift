@@ -3005,6 +3005,16 @@ final class AppState: ObservableObject {
                 enabled: true,
                 version: "v3.3.0",
                 iconName: "network"
+            ),
+            ProxyConfig(
+                name: "Xingchi Compatibility Proxy",
+                port: 8320,
+                healthUrl: "http://127.0.0.1:8320/health",
+                gitRepo: "https://github.com/trefeon/agentrouter-spoof-proxy.git",
+                startCommand: "./agentrouter-proxy",
+                enabled: true,
+                version: "v3.3.0",
+                iconName: "network"
             )
         ])
     }
@@ -3114,7 +3124,12 @@ struct ProxyStore {
     func load(defaults: [ProxyConfig]) -> [ProxyConfig] {
         guard let d = try? Data(contentsOf: url),
               let p = try? JSONDecoder().decode([ProxyConfig].self, from: d) else { return defaults }
-        return p.isEmpty ? defaults : p
+        guard !p.isEmpty else { return defaults }
+        var merged = p
+        for fallback in defaults where !p.contains(where: { $0.name == fallback.name || $0.port == fallback.port }) {
+            merged.append(fallback)
+        }
+        return merged
     }
 
     func save(_ proxies: [ProxyConfig]) {
@@ -5632,6 +5647,7 @@ struct ProxyEditor: View {
             Form {
                 Picker("Preset Template", selection: $selectedPreset) {
                     Text("AgentRouter Proxy (Port 8318)").tag("AgentRouter")
+                    Text("Xingchi Compatibility Proxy (Port 8320)").tag("Xingchi")
                     Text("Ollama Local AI (Port 11434)").tag("Ollama")
                     Text("LiteLLM Proxy (Port 4000)").tag("LiteLLM")
                     Text("Custom Script (Port 8000)").tag("Custom")
@@ -5682,6 +5698,12 @@ struct ProxyEditor: View {
             name = "AgentRouter Proxy"
             portStr = "8318"
             healthUrl = "http://127.0.0.1:8318/health"
+            gitRepo = "https://github.com/trefeon/agentrouter-spoof-proxy.git"
+            startCommand = "./agentrouter-proxy"
+        case "Xingchi":
+            name = "Xingchi Compatibility Proxy"
+            portStr = "8320"
+            healthUrl = "http://127.0.0.1:8320/health"
             gitRepo = "https://github.com/trefeon/agentrouter-spoof-proxy.git"
             startCommand = "./agentrouter-proxy"
         case "Ollama":
