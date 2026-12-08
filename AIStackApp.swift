@@ -126,6 +126,12 @@ struct ProxyConfig: Identifiable, Codable, Hashable {
     var iconName: String = "arrow.triangle.branch"
 }
 
+/// Local management API exposed through Microsoft devtunnel.
+/// Bật/tắt độc lập với 9Router; chỉ phục vụ thao tác model/combo.
+struct APIHostConfig: Codable {
+    var enabled: Bool = false
+}
+
 // MARK: - Design System
 /// Design tokens chuẩn Apple — spacing 4pt base, corner radius, semantic colors, typography.
 /// Dùng xuyên suốt thay vì hardcode từng giá trị.
@@ -831,6 +837,11 @@ final class AppState: ObservableObject {
     @Published var showRuntimeDetails: Bool = false
     @Published var backupBusy: Bool = false
     @Published var backupMessage: String = ""
+    @Published var apiHostEnabled: Bool = false
+    @Published var apiHostRunning: Bool = false
+    @Published var apiHostPublicURL: String = ""
+    @Published var apiHostBusy: Bool = false
+    @Published var apiHostMessage: String = "Đã tắt"
     private var lastBridgeHealAttempt: Date? = nil
     private var previousBridgeReady: Bool? = nil
     /// Bridge status: poll Tailscale thưa; khi đang recover thì dày hơn.
@@ -882,6 +893,28 @@ final class AppState: ObservableObject {
         return "\(key.prefix(8))…\(key.suffix(4))"
     }
 
+    var apiHostStatusText: String {
+        if !apiHostEnabled { return "Off" }
+        if apiHostBusy { return "Starting" }
+        if apiHostRunning && !apiHostPublicURL.isEmpty { return "Running" }
+        if apiHostRunning { return "Local" }
+        return "Check"
+    }
+
+    var apiHostStatusColor: Color {
+        if !apiHostEnabled { return DS.C.warning }
+        if apiHostBusy { return DS.C.brand }
+        if apiHostRunning && !apiHostPublicURL.isEmpty { return DS.C.success }
+        return DS.C.warning
+    }
+
+    var apiHostSubtitle: String {
+        if !apiHostEnabled { return "devtunnel · tắt" }
+        if apiHostBusy { return "Đang khởi động…" }
+        if !apiHostPublicURL.isEmpty { return apiHostPublicURL }
+        return "127.0.0.1:\(apiHostPort)"
+    }
+
     /// Combo dùng khi auto-apply Cursor (bridge bật) — ưu tiên combo đang apply của Cursor.
     var cursorComboForApply: String {
         if !cursorAppliedCombo.isEmpty { return cursorAppliedCombo }
@@ -890,12 +923,20 @@ final class AppState: ObservableObject {
     }
 
     private var backend: Process?
+    /// API Host (devtunnel) runtime.
+    private var apiHostServer: Process?
+    private var apiHostTunnel: Process?
+    private var apiHostStartInFlight = false
+    private var apiHostLastHealthAt: Date?
+    private let apiHostPort = 8330
+    private let apiHostTunnelID = "ai-gate-api-host"
     /// Poll theo tab đang mở — không chạy poll nền cho tab khác.
     private var sectionTimer: Timer?
     private var logTimer: Timer?
     private var logFileOffsets: [String: UInt64] = [:]
     private var quitting = false
     private let proxyStore = ProxyStore()
+    private let apiHostStore = APIHostStore()
     private let bridgeStore = CursorBridgeStore()
     private var toastDismissers: [UUID: DispatchWorkItem] = [:]
 
@@ -1008,10 +1049,17 @@ final class AppState: ObservableObject {
         previewCombo = bridgeStore.loadPreviewCombo(default: "my-combo")
         cursorAppliedCombo = bridgeStore.loadCursorCombo(default: "")
         codexAppliedCombo = bridgeStore.loadCodexCombo(default: "")
+        apiHostEnabled = apiHostStore.loadEnabled()
+        apiHostMessage = apiHostEnabled ? "Đang khôi phục API Host…" : "Đã tắt"
         launchBackendIfNeeded()
         startMenuBarHeartbeat()
         checkEnvironment(force: true)
         syncSectionPolling()
+        if apiHostEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.startAPIHost()
+            }
+        }
     }
 
     /// Ping router nhẹ — giữ menu bar/sidebar không quá cũ khi không ở Overview/Proxies.
@@ -1163,6 +1211,7 @@ final class AppState: ObservableObject {
         let logDir = ("~/ai-stack/logs" as NSString).expandingTildeInPath
         let proxyLog = (logDir as NSString).appendingPathComponent("agentrouter-proxy.log")
         let routerLog = (logDir as NSString).appendingPathComponent("9router.log")
+        let apiHostLog = (logDir as NSString).appendingPathComponent("api-host.log")
 
         // Read initial log offsets so we don't dump historical lines on launch
         if let f = FileHandle(forReadingAtPath: proxyLog) {
@@ -1175,12 +1224,18 @@ final class AppState: ObservableObject {
             logFileOffsets[routerLog] = f.offsetInFile
             try? f.close()
         }
+        if let f = FileHandle(forReadingAtPath: apiHostLog) {
+            f.seekToEndOfFile()
+            logFileOffsets[apiHostLog] = f.offsetInFile
+            try? f.close()
+        }
 
         logTimer?.invalidate()
         logTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.readNewLogLines(path: proxyLog, source: "AgentRouter")
                 self?.readNewLogLines(path: routerLog, source: "9Router")
+                self?.readNewLogLines(path: apiHostLog, source: "APIHost")
                 self?.refreshLogDiskUsage()
             }
         }
@@ -1227,6 +1282,7 @@ final class AppState: ObservableObject {
     func refresh() {
         refreshRouterStatusOnly(force: true)
         refreshProxyStatuses()
+        refreshAPIHostStatus()
     }
 
     /// Chỉ check 9Router — dùng heartbeat menu bar + auto-heal nhẹ.
@@ -1373,8 +1429,18 @@ final class AppState: ObservableObject {
             let nodeOk = nodeVer.contains("v20.")
             items.append(EnvItem(name: "Node.js (v20)", category: "JavaScript Runtime", required: "v20.20.2", installed: nodeOk ? nodeVer : (nodeVer.contains("v") ? nodeVer : "Not installed"), isReady: nodeOk, iconName: "shield.checkmark", statusDescription: nodeOk ? "Node.js v20 LTS verified" : "Requires v20 LTS"))
 
-            // 4. 9Router CLI
-            let routerVer = self.execShell("\(envPath)command -v 9router >/dev/null && 9router --version 2>/dev/null | head -n 1 || echo 'Missing'")
+            // 4. 9Router CLI — resolve the newest install across nvm node versions.
+            // PATH is pinned to Node v20 for the runtime check, but 9Router may have
+            // been updated under another Node version, so don't trust `command -v`.
+            let routerVer = self.execShell("""
+            \(envPath)
+            NINE_BIN="$(for b in "$HOME"/.nvm/versions/node/*/bin/9router(N) /opt/homebrew/bin/9router /usr/local/bin/9router; do
+              [[ -x "$b" ]] || continue
+              v="$("$b" --version 2>/dev/null | head -n 1)"
+              [[ -n "$v" ]] && print -r -- "$v|$b"
+            done | sort -V | tail -n 1 | cut -d'|' -f2-)"
+            [ -n "$NINE_BIN" ] && "$NINE_BIN" --version 2>/dev/null | head -n 1 || echo 'Missing'
+            """)
             let routerOk = !routerVer.contains("Missing") && !routerVer.isEmpty
             items.append(EnvItem(name: "9Router CLI", category: "Command Line Interface", required: "0.5.55", installed: routerOk ? routerVer : "Not installed", isReady: routerOk, iconName: "viewfinder", statusDescription: routerOk ? "Globally installed" : "Not installed"))
 
@@ -1616,6 +1682,9 @@ final class AppState: ObservableObject {
                 self?.isBusy = false
                 self?.addLog("Services restarted successfully", level: .success, source: "System", detail: output.isEmpty ? nil : output, notify: true)
                 self?.refresh()
+                if let self = self, self.apiHostEnabled {
+                    self.startAPIHost()
+                }
             }
         }
     }
@@ -1642,6 +1711,10 @@ final class AppState: ObservableObject {
         isBusy = true
         lastAction = "Stopping all services (Funnel + 9Router + proxies)..."
         addLog("Stopping all related services: Funnel, 9Router, proxies, auto-heal...", level: .warning, source: "System", notify: true)
+
+        apiHostEnabled = false
+        apiHostStore.saveEnabled(false)
+        stopAPIHost()
 
         backend?.terminate()
         backend = nil
@@ -1685,6 +1758,299 @@ final class AppState: ObservableObject {
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    // MARK: - API Host (devtunnel)
+
+    func setAPIHostEnabled(_ enabled: Bool) {
+        guard apiHostEnabled != enabled else { return }
+        apiHostEnabled = enabled
+        apiHostStore.saveEnabled(enabled)
+        if enabled {
+            addLog("Đang bật API Host (devtunnel)…", level: .info, source: "APIHost", notify: true)
+            startAPIHost()
+        } else {
+            stopAPIHost()
+        }
+    }
+
+    private func startAPIHost() {
+        guard apiHostEnabled, !quitting, !apiHostStartInFlight else { return }
+        guard let script = Bundle.main.path(forResource: "api_host", ofType: "py"),
+              FileManager.default.fileExists(atPath: script) else {
+            failAPIHost("Thiếu api_host.py trong app bundle.")
+            return
+        }
+        guard apiHostStore.ensureToken() != nil else {
+            failAPIHost("Không tạo được API Host token.")
+            return
+        }
+        guard !execShell("command -v devtunnel").isEmpty else {
+            failAPIHost("Chưa cài devtunnel. Cài bằng: brew install --cask devtunnel.")
+            return
+        }
+        let login = execShell("devtunnel user show 2>&1")
+        guard login.lowercased().contains("logged in") else {
+            failAPIHost("devtunnel chưa đăng nhập. Chạy: devtunnel user login.")
+            return
+        }
+
+        apiHostStartInFlight = true
+        apiHostBusy = true
+        apiHostRunning = false
+        apiHostPublicURL = ""
+        apiHostMessage = "Đang khởi động API Host…"
+        killPort(apiHostPort)
+        _ = execShell("pkill -f 'devtunnel host \(apiHostTunnelID)' 2>/dev/null || true")
+
+        let logPath = Self.apiHostLogPath()
+        let logHandle = Self.appendLogHandle(logPath)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = [
+            script,
+            "--port", "\(apiHostPort)",
+            "--token-file", apiHostStore.tokenPath
+        ]
+        process.environment = Self.standardEnvironment()
+        process.standardOutput = logHandle
+        process.standardError = logHandle
+        do {
+            try process.run()
+            apiHostServer = process
+        } catch {
+            failAPIHost("Không chạy được API Host: \(error.localizedDescription)")
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.beginAPIHostTunnel()
+        }
+    }
+
+    private func beginAPIHostTunnel() {
+        guard apiHostEnabled, !quitting else { return }
+        let tunnelID = apiHostTunnelID
+        let port = apiHostPort
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            if let error = self.ensureDevTunnel(tunnelID: tunnelID, port: port) {
+                Task { @MainActor in
+                    if self.apiHostEnabled {
+                        self.failAPIHost(error)
+                    }
+                }
+                return
+            }
+            Task { @MainActor in
+                self.launchAPIHostTunnel(tunnelID: tunnelID, port: port)
+            }
+        }
+    }
+
+    private func launchAPIHostTunnel(tunnelID: String, port: Int) {
+        guard apiHostEnabled, !quitting else { return }
+        let tunnel = Process()
+        tunnel.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        tunnel.arguments = ["devtunnel", "host", tunnelID]
+        tunnel.environment = Self.standardEnvironment()
+        let logHandle = Self.appendLogHandle(Self.apiHostLogPath())
+        tunnel.standardOutput = logHandle
+        tunnel.standardError = logHandle
+        do {
+            try tunnel.run()
+            apiHostTunnel = tunnel
+        } catch {
+            failAPIHost("Không chạy được devtunnel: \(error.localizedDescription)")
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            for _ in 0..<20 {
+                if !tunnel.isRunning { break }
+                Thread.sleep(forTimeInterval: 1.0)
+                let json = self.execShell("devtunnel show \(tunnelID) --json 2>/dev/null")
+                if let url = Self.parseDevTunnelURL(json, port: port) {
+                    Task { @MainActor in
+                        self.finishAPIHostStart(url: url)
+                    }
+                    return
+                }
+            }
+
+            Task { @MainActor in
+                guard self.apiHostEnabled else { return }
+                self.apiHostStartInFlight = false
+                self.apiHostBusy = false
+                self.apiHostMessage = "DevTunnel chưa lên — kiểm tra log API Host."
+                self.addLog(
+                    "API Host local đã chạy nhưng chưa lấy được URL devtunnel.",
+                    level: .warning,
+                    source: "APIHost",
+                    notify: true
+                )
+            }
+        }
+    }
+
+    private func finishAPIHostStart(url: String) {
+        guard apiHostEnabled else { return }
+        apiHostStartInFlight = false
+        apiHostBusy = false
+        apiHostPublicURL = url
+        apiHostMessage = "Public: \(url)"
+        addLog("API Host đã chạy: \(url)", level: .success, source: "APIHost", notify: true)
+        refreshAPIHostStatus(force: true)
+    }
+
+    private func failAPIHost(_ message: String) {
+        guard apiHostEnabled else { return }
+        apiHostStartInFlight = false
+        apiHostBusy = false
+        apiHostRunning = false
+        apiHostPublicURL = ""
+        apiHostMessage = message
+        addLog(message, level: .error, source: "APIHost", notify: true)
+    }
+
+    private func stopAPIHost() {
+        apiHostStartInFlight = false
+        apiHostBusy = false
+        if let server = apiHostServer, server.isRunning { server.terminate() }
+        apiHostServer = nil
+        if let tunnel = apiHostTunnel, tunnel.isRunning { tunnel.terminate() }
+        apiHostTunnel = nil
+        killPort(apiHostPort)
+        _ = execShell("pkill -f 'devtunnel host \(apiHostTunnelID)' 2>/dev/null || true")
+        apiHostRunning = false
+        apiHostPublicURL = ""
+        apiHostMessage = apiHostEnabled ? "Đang tắt…" : "Đã tắt"
+        addLog("API Host (devtunnel) đã tắt", level: .info, source: "APIHost")
+    }
+
+    private func refreshAPIHostStatus(force: Bool = false) {
+        guard apiHostEnabled else {
+            if apiHostRunning { apiHostRunning = false }
+            return
+        }
+        if !force, let last = apiHostLastHealthAt, Date().timeIntervalSince(last) < 4 {
+            return
+        }
+        apiHostLastHealthAt = Date()
+        check("http://127.0.0.1:\(apiHostPort)/health") { [weak self] ok in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.apiHostRunning != ok {
+                    self.apiHostRunning = ok
+                }
+                if !ok, self.apiHostEnabled, !self.apiHostBusy {
+                    self.apiHostMessage = "API Host chưa phản hồi (port \(self.apiHostPort))."
+                } else if ok, !self.apiHostPublicURL.isEmpty, !self.apiHostBusy {
+                    self.apiHostMessage = "Public: \(self.apiHostPublicURL)"
+                }
+                if let tunnel = self.apiHostTunnel, !tunnel.isRunning, !self.apiHostPublicURL.isEmpty {
+                    self.apiHostPublicURL = ""
+                    if self.apiHostEnabled, !self.apiHostBusy {
+                        self.apiHostMessage = "DevTunnel đã dừng — tắt/bật lại để khôi phục."
+                    }
+                    self.addLog("DevTunnel API Host đã dừng.", level: .warning, source: "APIHost")
+                }
+            }
+        }
+    }
+
+    func copyAPIHostURL() {
+        guard !apiHostPublicURL.isEmpty else {
+            showToast("API Host chưa có public URL.", level: .warning)
+            return
+        }
+        copy(apiHostPublicURL, notice: "Đã copy API Host URL")
+    }
+
+    func copyAPIHostToken() {
+        guard let token = apiHostStore.loadToken() else {
+            showToast("Chưa có API Host token — bật API Host trước.", level: .warning)
+            return
+        }
+        copy(token, notice: "Đã copy API Host token")
+    }
+
+    nonisolated private func ensureDevTunnel(tunnelID: String, port: Int) -> String? {
+        let listJSON = execShell("devtunnel list --json 2>/dev/null")
+        let tunnelCount: Int = {
+            guard let obj = Self.parseJSONObject(listJSON),
+                  let tunnels = obj["tunnels"] as? [[String: Any]] else { return 0 }
+            return tunnels.count
+        }()
+        let exists: Bool = {
+            guard let obj = Self.parseJSONObject(listJSON),
+                  let tunnels = obj["tunnels"] as? [[String: Any]] else { return false }
+            return tunnels.contains { item in
+                guard let id = item["tunnelId"] as? String else { return false }
+                return id == tunnelID || id.hasPrefix(tunnelID + ".")
+            }
+        }()
+
+        if !exists {
+            if tunnelCount >= 10 {
+                return "devtunnel đã đạt giới hạn 10 tunnel. Xoá bớt 1 tunnel rồi bật lại API Host."
+            }
+            let output = execShell("devtunnel create \(tunnelID) --allow-anonymous --expiration 30d 2>&1")
+            let after = execShell("devtunnel list --json 2>/dev/null")
+            if !after.contains(tunnelID) {
+                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return detail.isEmpty ? "Không tạo được devtunnel." : "Không tạo được devtunnel: \(detail)"
+            }
+        } else {
+            // Gia hạn tunnel để giữ nguyên public URL qua các lần chạy app.
+            _ = execShell("devtunnel update \(tunnelID) --expiration 30d >/dev/null 2>&1 || true")
+            _ = execShell("devtunnel access create \(tunnelID) --anonymous >/dev/null 2>&1 || true")
+        }
+
+        let portsJSON = execShell("devtunnel port list \(tunnelID) --json 2>/dev/null")
+        let hasPort = portsJSON.contains("\"portNumber\": \(port)") || portsJSON.contains("\"portNumber\":\(port)")
+        if !hasPort {
+            let output = execShell("devtunnel port create \(tunnelID) -p \(port) --protocol http 2>&1")
+            let after = execShell("devtunnel port list \(tunnelID) --json 2>/dev/null")
+            if !after.contains("\"portNumber\": \(port)") && !after.contains("\"portNumber\":\(port)") {
+                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                return detail.isEmpty ? "Không tạo được port \(port) cho devtunnel." : "Không tạo được devtunnel port: \(detail)"
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func apiHostLogPath() -> String {
+        let logDir = ("~/ai-stack/logs" as NSString).expandingTildeInPath
+        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        return (logDir as NSString).appendingPathComponent("api-host.log")
+    }
+
+    nonisolated private static func appendLogHandle(_ path: String) -> FileHandle? {
+        if !FileManager.default.fileExists(atPath: path) {
+            FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        guard let handle = FileHandle(forWritingAtPath: path) else { return FileHandle.nullDevice }
+        handle.seekToEndOfFile()
+        return handle
+    }
+
+    nonisolated private static func parseDevTunnelURL(_ raw: String, port: Int) -> String? {
+        guard let obj = parseJSONObject(raw),
+              let tunnel = obj["tunnel"] as? [String: Any],
+              let ports = tunnel["ports"] as? [[String: Any]] else { return nil }
+        for item in ports {
+            let number: Int? = {
+                if let n = item["portNumber"] as? Int { return n }
+                if let s = item["portNumber"] as? String { return Int(s) }
+                return nil
+            }()
+            let uri = item["portUri"] as? String ?? ""
+            guard number == port, uri.hasPrefix("http") else { continue }
+            return uri.hasSuffix("/") ? String(uri.dropLast()) : uri
+        }
+        return nil
     }
 
     func openTailscaleInstall() {
@@ -2737,7 +3103,7 @@ final class AppState: ObservableObject {
         )
     }
 
-    private static func parseJSONObject(_ raw: String) -> [String: Any]? {
+    nonisolated private static func parseJSONObject(_ raw: String) -> [String: Any]? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = trimmed.firstIndex(of: "{"),
               let end = trimmed.lastIndex(of: "}"),
@@ -2998,6 +3364,7 @@ final class AppState: ObservableObject {
         stopUsageSSE()
         backend?.terminate()
         backend = nil
+        stopAPIHost()
         addLog("Quit: shutting down Funnel + 9Router + proxies...", level: .warning, source: "System")
         runManagerSync("--shutdown")
         NSApp.terminate(nil)
@@ -3022,11 +3389,13 @@ final class AppState: ObservableObject {
         stopUsageSSE()
         backend?.terminate()
         backend = nil
+        stopAPIHost()
         runManagerSync("--shutdown")
     }
 
     func finishQuit() {
         // Belt-and-suspenders: ensure ports/Funnel are down even if terminate raced.
+        stopAPIHost()
         runManagerSync("--shutdown")
         backend?.terminate()
         backend = nil
@@ -3249,6 +3618,58 @@ struct ProxyStore {
         if let d = try? JSONEncoder().encode(proxies) {
             try? d.write(to: url, options: .atomic)
         }
+    }
+}
+
+struct APIHostStore {
+    private let dir: URL = {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AI Stack", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    var tokenPath: String {
+        dir.appendingPathComponent("api-host-token").path
+    }
+
+    private var stateURL: URL {
+        dir.appendingPathComponent("api-host.json")
+    }
+
+    func loadEnabled() -> Bool {
+        guard let data = try? Data(contentsOf: stateURL),
+              let config = try? JSONDecoder().decode(APIHostConfig.self, from: data) else {
+            return false
+        }
+        return config.enabled
+    }
+
+    func saveEnabled(_ enabled: Bool) {
+        let config = APIHostConfig(enabled: enabled)
+        guard let data = try? JSONEncoder().encode(config) else { return }
+        try? data.write(to: stateURL, options: .atomic)
+    }
+
+    func loadToken() -> String? {
+        guard let raw = try? String(contentsOfFile: tokenPath, encoding: .utf8) else { return nil }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
+    func ensureToken() -> String? {
+        if let token = loadToken() { return token }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        let url = URL(fileURLWithPath: tokenPath)
+        guard let data = token.data(using: .utf8),
+              (try? data.write(to: url, options: .atomic)) != nil else {
+            return nil
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenPath)
+        return token
     }
 }
 
@@ -4596,7 +5017,43 @@ struct OverviewView: View {
                 }
             }
 
-            // 4. Proxies
+            Divider().padding(.leading, 42)
+
+            // 4. API Host (devtunnel)
+            serviceRow(
+                icon: "dot.radiowaves.left.and.right",
+                color: Color(red: 0.16, green: 0.62, blue: 0.96),
+                title: "API Host",
+                comboName: "devtunnel",
+                statusText: state.apiHostStatusText,
+                statusColor: state.apiHostStatusColor
+            ) {
+                Button {
+                    state.setAPIHostEnabled(!state.apiHostEnabled)
+                } label: {
+                    Label(state.apiHostEnabled ? "Tắt API Host" : "Bật API Host", systemImage: "power")
+                }
+                .disabled(state.apiHostBusy)
+
+                Divider()
+
+                Button {
+                    state.copyAPIHostURL()
+                } label: {
+                    Label("Copy Public Endpoint", systemImage: "doc.on.doc")
+                }
+                .disabled(state.apiHostPublicURL.isEmpty)
+
+                Button {
+                    state.copyAPIHostToken()
+                } label: {
+                    Label("Copy API Token", systemImage: "key")
+                }
+                .disabled(!state.apiHostEnabled)
+            }
+            .help(state.apiHostMessage)
+
+            // 5. Proxies
             ForEach(state.proxies) { proxy in
                 Divider().padding(.leading, 42)
                 serviceRow(
@@ -7204,6 +7661,19 @@ struct MenuBarView: View {
                         subtitleCyan: true,
                         statusText: state.routerStatus == .ready ? "Running" : "Offline",
                         statusColor: state.routerStatus == .ready ? .green : .orange
+                    )
+
+                    Divider().padding(.leading, 46)
+
+                    // API Host (devtunnel)
+                    menuServiceRow(
+                        icon: "dot.radiowaves.left.and.right",
+                        color: Color(red: 0.16, green: 0.62, blue: 0.96),
+                        title: "API Host",
+                        subtitle: state.apiHostSubtitle,
+                        subtitleCyan: state.apiHostPublicURL.hasPrefix("http"),
+                        statusText: state.apiHostStatusText,
+                        statusColor: state.apiHostStatusColor
                     )
 
                     ForEach(state.activeProxies) { p in

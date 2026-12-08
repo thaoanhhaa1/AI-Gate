@@ -23,8 +23,9 @@ _(Hoặc mở Terminal, gõ `cd ` rồi kéo thả thư mục dự án vào cử
 3. Trong **Active Services**: **Cursor** (Funnel + combo) và **Codex** (local + combo) — đổi combo riêng từng service.
 4. **Combo & Vision Adapter** trên Overview chỉ để **xem** model con + trạng thái; chọn combo ở đây không apply.
 5. Tắt toggle Cursor = chỉ tắt Funnel/Cursor path; 9Router/Codex local vẫn chạy.
-6. **Quit / Stop** app: tắt hết Funnel + 9Router + proxies.
-7. **Cursor Pro bắt buộc cho AI Gate:** gói **Free** chỉ dùng **Auto**, không chọn được named model (`my-combo`). Nếu hiện *Named models unavailable — Free plans can only use Auto* thì **Upgrade to Pro** rồi chọn lại combo — đừng bấm *Switch to Auto* nếu muốn đi qua AI Gate. Codex (local) không bị hạn chế này.
+6. **API Host** (Overview → hàng API Host) là option bật/tắt riêng: khi bật, app chạy API local `:8330` và mở bằng Microsoft devtunnel để thêm/xoá model khỏi provider hoặc combo 9Router từ máy khác. Cần `devtunnel user login`; mỗi request dùng `Authorization: Bearer <token>` (copy token trong menu API Host).
+7. **Quit / Stop** app: tắt hết Funnel + 9Router + proxies.
+8. **Cursor Pro bắt buộc cho AI Gate:** gói **Free** chỉ dùng **Auto**, không chọn được named model (`my-combo`). Nếu hiện *Named models unavailable — Free plans can only use Auto* thì **Upgrade to Pro** rồi chọn lại combo — đừng bấm *Switch to Auto* nếu muốn đi qua AI Gate. Codex (local) không bị hạn chế này.
 
 Lệnh thủ công:
 

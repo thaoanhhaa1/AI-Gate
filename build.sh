@@ -32,6 +32,7 @@ cp "$ROOT/Assets/codex_test.py" "$RES/codex_test.py"
 cp "$ROOT/Assets/cursor_test.py" "$RES/cursor_test.py"
 cp "$ROOT/Assets/cursor_responses_shim.py" "$RES/cursor_responses_shim.py"
 cp "$ROOT/Assets/backup_restore.py" "$RES/backup_restore.py"
+cp "$ROOT/Assets/api_host.py" "$RES/api_host.py"
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 echo ""

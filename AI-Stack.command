@@ -25,8 +25,12 @@ LOG_DIR="$APP_DIR/logs"
 
 PROXY_PORT=8318
 XINGCHI_PROXY_PORT=8320
+XINGCHI_RAW_PORT=8321
 XINGCHI_TARGET_HOST="api.xingchiapi.com"
 ROUTER_PORT=20128
+# API Host (devtunnel) — local management API exposed by the native app.
+API_HOST_PORT=8330
+API_HOST_TUNNEL="ai-gate-api-host"
 # Cursor Agent uses /v1/responses; 9Router often returns empty output there.
 # Funnel points at this shim; Codex stays on ROUTER_PORT (chat/completions).
 CURSOR_SHIM_PORT=20129
@@ -35,6 +39,7 @@ NINE_REQUIRED="0.5.55"
 
 PROXY_LOG="$LOG_DIR/agentrouter-proxy.log"
 XINGCHI_PROXY_LOG="$LOG_DIR/xingchi-proxy.log"
+XINGCHI_SHIM_LOG="$LOG_DIR/xingchi-responses-shim.log"
 ROUTER_LOG="$LOG_DIR/9router.log"
 CURSOR_SHIM_LOG="$LOG_DIR/cursor-responses-shim.log"
 BRIDGE_DIR="$APP_DIR/cursor-bridge"
@@ -128,6 +133,34 @@ start_cursor_shim() {
         sleep 0.15
     done
     fail "Cursor Responses shim không listen trên :$CURSOR_SHIM_PORT"
+    return 1
+}
+
+start_xingchi_shim() {
+    if [[ -z "$CURSOR_SHIM_PY" || ! -f "$CURSOR_SHIM_PY" ]]; then
+        warn "Thiếu cursor_responses_shim.py — Xingchi Responses tuning không hoạt động."
+        return 1
+    fi
+    if listening "$XINGCHI_PROXY_PORT"; then
+        return 0
+    fi
+    mkdir -p "$LOG_DIR"
+    {
+        print -r -- "---- $(date) start_xingchi_shim ----"
+        print -r -- "listen=:$XINGCHI_PROXY_PORT upstream=http://127.0.0.1:$XINGCHI_RAW_PORT"
+    } >>"$XINGCHI_SHIM_LOG" 2>&1
+    nohup /usr/bin/python3 "$CURSOR_SHIM_PY" \
+        --listen "$XINGCHI_PROXY_PORT" \
+        --upstream "http://127.0.0.1:$XINGCHI_RAW_PORT" \
+        >>"$XINGCHI_SHIM_LOG" 2>&1 </dev/null &
+    local i
+    for i in {1..20}; do
+        if listening "$XINGCHI_PROXY_PORT"; then
+            return 0
+        fi
+        sleep 0.15
+    done
+    fail "Xingchi Responses shim không listen trên :$XINGCHI_PROXY_PORT"
     return 1
 }
 
@@ -309,6 +342,38 @@ section() {
 
 cmd() { command -v "$1" >/dev/null 2>&1; }
 
+# 9Router is installed per Node version (nvm). Resolve the newest install instead
+# of trusting PATH, which may still point at an older pinned Node (see PATH above).
+nine_router_bin() {
+    local b v
+    {
+        for b in "$HOME"/.nvm/versions/node/*/bin/9router(N) /opt/homebrew/bin/9router /usr/local/bin/9router; do
+            [[ -x "$b" ]] || continue
+            v="$("$b" --version 2>/dev/null | head -n 1)"
+            [[ -n "$v" ]] && print -r -- "$v|$b"
+        done
+    } | sort -V | tail -n 1 | cut -d'|' -f2-
+}
+NINE_BIN="$(nine_router_bin)"
+[[ -n "$NINE_BIN" ]] || NINE_BIN="9router"
+
+# 9Router's launcher runs through `#!/usr/bin/env node`, but this manager pins
+# Node 20 first in PATH for the proxy/runtime checks. A newer 9Router install
+# (0.5.123+, installed under Node 22) then runs on Node 20, where its sqlite
+# driver fails ("No SQLite driver available") and the dashboard looks empty —
+# i.e. it appears to need setup from scratch. Launch it with the Node binary
+# from the same nvm install as the resolved 9router command.
+nine_router_run() {
+    local dir=""
+    [[ "$NINE_BIN" == /* ]] && dir="$(dirname "$NINE_BIN")"
+    if [[ -n "$dir" && -x "$dir/node" ]]; then
+        print -r -- "---- $(date) 9router via $dir/node ----" >>"$ROUTER_LOG"
+        nohup env "PATH=$dir:$PATH" "$NINE_BIN" "$@" >>"$ROUTER_LOG" 2>&1 </dev/null &
+    else
+        nohup "$NINE_BIN" "$@" >>"$ROUTER_LOG" 2>&1 </dev/null &
+    fi
+}
+
 pause() {
     print ""
     read -r "?${DIM}  Press Enter to continue...${R}"
@@ -443,15 +508,18 @@ bootstrap() {
 
     # 9Router exact version
     local nr_version=""
-    if cmd 9router; then
-        nr_version="$(9router --version 2>/dev/null | head -n 1 || true)"
+    if [[ "$NINE_BIN" != "9router" ]]; then
+        nr_version="$("$NINE_BIN" --version 2>/dev/null | head -n 1 || true)"
         ok "9Router command found${nr_version:+ ($nr_version)}"
+        ok "Path: $NINE_BIN"
     else
         info "Đang cài 9Router $NINE_REQUIRED..."
         npm install -g "9router@$NINE_REQUIRED" || {
             fail "Cài 9Router thất bại."
             return 1
         }
+        NINE_BIN="$(nine_router_bin)"
+        [[ -n "$NINE_BIN" ]] || NINE_BIN="9router"
         ok "9Router $NINE_REQUIRED installed"
     fi
 
@@ -697,27 +765,51 @@ start_xingchi_proxy() {
         return 1
     fi
 
-    info "Starting Xingchi compatibility proxy..."
-    nohup env \
-        LISTEN_ADDRESS=127.0.0.1 \
-        LISTEN_PORT="$XINGCHI_PROXY_PORT" \
-        TARGET_PROTOCOL=https \
-        TARGET_HOST="$XINGCHI_TARGET_HOST" \
-        TARGET_PORT=443 \
-        SPOOF_PROFILE=opencode \
-        INJECT_SYSTEM_PROMPT= \
-        AR_API_KEY= \
-        MODELS_CSV="gpt-6.1-sol" \
-        "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
-    local pid=$!
+    # Raw spoof proxy listens on XINGCHI_RAW_PORT; the Responses shim in front of it
+    # forces reasoning.effort=none for gpt-6.1-sol so 9Router doesn't abort early.
+    if listening "$XINGCHI_RAW_PORT"; then
+        if ! http_ok "http://127.0.0.1:$XINGCHI_RAW_PORT/health"; then
+            warn "Port :$XINGCHI_RAW_PORT đang được process khác sử dụng."
+            warn "Không tự kill process để tránh ghi đè cấu hình."
+            return 1
+        fi
+        info "Xingchi raw proxy đã chạy trên :$XINGCHI_RAW_PORT"
+    else
+        info "Starting Xingchi raw proxy on :$XINGCHI_RAW_PORT..."
+        nohup env \
+            LISTEN_ADDRESS=127.0.0.1 \
+            LISTEN_PORT="$XINGCHI_RAW_PORT" \
+            TARGET_PROTOCOL=https \
+            TARGET_HOST="$XINGCHI_TARGET_HOST" \
+            TARGET_PORT=443 \
+            SPOOF_PROFILE=opencode \
+            INJECT_SYSTEM_PROMPT= \
+            AR_API_KEY= \
+            MODELS_CSV="gpt-6.1-sol" \
+            "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
+        local pid=$!
+
+        if ! wait_http "http://127.0.0.1:$XINGCHI_RAW_PORT/health" 20; then
+            fail "Xingchi raw proxy không READY."
+            show_tail "$XINGCHI_PROXY_LOG" 50
+            return 1
+        fi
+        ok "Xingchi raw proxy READY (PID $pid)"
+    fi
+
+    info "Starting Xingchi Responses shim on :$XINGCHI_PROXY_PORT..."
+    if ! start_xingchi_shim; then
+        show_tail "$XINGCHI_SHIM_LOG" 50
+        return 1
+    fi
 
     if wait_http "http://127.0.0.1:$XINGCHI_PROXY_PORT/health" 20; then
-        ok "Xingchi proxy READY (PID $pid)"
+        ok "Xingchi proxy READY (shim :$XINGCHI_PROXY_PORT → raw :$XINGCHI_RAW_PORT)"
         return 0
     fi
 
     fail "Xingchi proxy không READY."
-    show_tail "$XINGCHI_PROXY_LOG" 50
+    show_tail "$XINGCHI_SHIM_LOG" 50
     return 1
 }
 
@@ -745,13 +837,12 @@ start_router() {
     : > "$ROUTER_LOG"
 
     info "Starting 9Router..."
-    info "Command: 9router --port $ROUTER_PORT --no-browser --skip-update"
+    info "Command: $NINE_BIN --port $ROUTER_PORT --no-browser --skip-update"
 
-    nohup 9router \
+    nine_router_run \
         --port "$ROUTER_PORT" \
         --no-browser \
-        --skip-update \
-        >>"$ROUTER_LOG" 2>&1 </dev/null &
+        --skip-update
 
     local pid=$!
     info "9Router process started (PID $pid)"
@@ -932,6 +1023,11 @@ diagnostics() {
     if listening "$XINGCHI_PROXY_PORT"; then
         ok "Port :$XINGCHI_PROXY_PORT đang LISTEN"
         check_xingchi_proxy_health && xingchi_ok=1
+        if listening "$XINGCHI_RAW_PORT"; then
+            ok "Port :$XINGCHI_RAW_PORT (raw proxy) đang LISTEN"
+        else
+            warn "Port :$XINGCHI_RAW_PORT (raw proxy) không LISTEN"
+        fi
     else
         fail "Port :$XINGCHI_PROXY_PORT không LISTEN"
     fi
@@ -1460,17 +1556,22 @@ start_xingchi_proxy_quiet() {
     if listening "$XINGCHI_PROXY_PORT"; then return 1; fi
     [[ -x "$PROXY_BIN" ]] || return 1
 
-    nohup env \
-        LISTEN_ADDRESS=127.0.0.1 \
-        LISTEN_PORT="$XINGCHI_PROXY_PORT" \
-        TARGET_PROTOCOL=https \
-        TARGET_HOST="$XINGCHI_TARGET_HOST" \
-        TARGET_PORT=443 \
-        SPOOF_PROFILE=opencode \
-        INJECT_SYSTEM_PROMPT= \
-        AR_API_KEY= \
-        MODELS_CSV="gpt-6.1-sol" \
-        "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
+    if ! listening "$XINGCHI_RAW_PORT"; then
+        nohup env \
+            LISTEN_ADDRESS=127.0.0.1 \
+            LISTEN_PORT="$XINGCHI_RAW_PORT" \
+            TARGET_PROTOCOL=https \
+            TARGET_HOST="$XINGCHI_TARGET_HOST" \
+            TARGET_PORT=443 \
+            SPOOF_PROFILE=opencode \
+            INJECT_SYSTEM_PROMPT= \
+            AR_API_KEY= \
+            MODELS_CSV="gpt-6.1-sol" \
+            "$PROXY_BIN" >>"$XINGCHI_PROXY_LOG" 2>&1 </dev/null &
+        wait_http "http://127.0.0.1:$XINGCHI_RAW_PORT/health" 10 || return 1
+    fi
+
+    start_xingchi_shim || return 1
     wait_http "http://127.0.0.1:$XINGCHI_PROXY_PORT/health" 10
 }
 
@@ -1478,13 +1579,12 @@ start_router_quiet() {
     if router_healthy_quiet; then return 0; fi
     # Never kill a process that happens to own our port.
     if listening "$ROUTER_PORT"; then return 1; fi
-    cmd 9router || return 1
+    [[ "$NINE_BIN" != "9router" ]] || return 1
 
-    nohup 9router \
+    nine_router_run \
         --port "$ROUTER_PORT" \
         --no-browser \
-        --skip-update \
-        >>"$ROUTER_LOG" 2>&1 </dev/null &
+        --skip-update
 
     wait_http "http://127.0.0.1:$ROUTER_PORT/dashboard" 20
 }
@@ -1597,16 +1697,20 @@ stop_all() {
     stop_autoheal
     # Temporary Funnel stop — keep wanted so Enable intent survives relaunch.
     stop_bridge_runtime >/dev/null 2>&1 || true
+    pkill -9 -f "api_host.py" 2>/dev/null || true
+    pkill -9 -f "devtunnel host ${API_HOST_TUNNEL}" 2>/dev/null || true
     pkill -9 -f "cursor_responses_shim.py" 2>/dev/null || true
     pkill -9 -f "agentrouter-proxy" 2>/dev/null || true
     pkill -9 -f "9router" 2>/dev/null || true
     stop_port_force "$CURSOR_SHIM_PORT" "Cursor Responses Shim"
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy"
     stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy"
+    stop_port_force "$XINGCHI_RAW_PORT" "Xingchi Raw Proxy"
     stop_port_force "$ROUTER_PORT" "9Router"
+    stop_port_force "$API_HOST_PORT" "API Host"
 
     print ""
-    if ! listening "$PROXY_PORT" && ! listening "$XINGCHI_PROXY_PORT" && ! listening "$ROUTER_PORT" && ! listening "$CURSOR_SHIM_PORT"; then
+    if ! listening "$PROXY_PORT" && ! listening "$XINGCHI_PROXY_PORT" && ! listening "$XINGCHI_RAW_PORT" && ! listening "$ROUTER_PORT" && ! listening "$CURSOR_SHIM_PORT" && ! listening "$API_HOST_PORT"; then
         ok "AI Stack đã STOP hoàn toàn."
     else
         warn "Vẫn còn process trên một trong các port."
@@ -1737,6 +1841,8 @@ if [[ "${1:-}" == "--shutdown" ]]; then
     pgrep -f "AI-Stack.command.*--background" | grep -v "^${current_pid}$" | xargs kill -9 2>/dev/null || true
     pgrep -f "AI-Stack.command.*--restart" | grep -v "^${current_pid}$" | xargs kill -9 2>/dev/null || true
     pkill -9 -f "autoheal_loop" 2>/dev/null || true
+    pkill -9 -f "api_host.py" 2>/dev/null || true
+    pkill -9 -f "devtunnel host ${API_HOST_TUNNEL}" 2>/dev/null || true
     pkill -9 -f "cursor_responses_shim.py" 2>/dev/null || true
     pkill -9 -f "agentrouter-proxy" 2>/dev/null || true
     pkill -9 -f "9router" 2>/dev/null || true
@@ -1745,7 +1851,9 @@ if [[ "${1:-}" == "--shutdown" ]]; then
     stop_port_force "$CURSOR_SHIM_PORT" "Cursor Responses Shim" >/dev/null 2>&1 || true
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
     stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
+    stop_port_force "$XINGCHI_RAW_PORT" "Xingchi Raw Proxy" >/dev/null 2>&1 || true
     stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
+    stop_port_force "$API_HOST_PORT" "API Host" >/dev/null 2>&1 || true
     # Final Funnel/Serve sweep in case Tailscale raced.
     if ts="$(find_tailscale 2>/dev/null)"; then
         "$ts" serve reset >/dev/null 2>&1 || true
@@ -1952,9 +2060,13 @@ if [[ "${1:-}" == "--background" ]]; then
         stop_autoheal
         # Background died (Quit/Stop already ran --shutdown). Sweep Funnel + ports.
         stop_bridge_runtime >/dev/null 2>&1 || true
+        pkill -9 -f "api_host.py" 2>/dev/null || true
+        pkill -9 -f "devtunnel host ${API_HOST_TUNNEL}" 2>/dev/null || true
         stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
         stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
+        stop_port_force "$XINGCHI_RAW_PORT" "Xingchi Raw Proxy" >/dev/null 2>&1 || true
         stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
+        stop_port_force "$API_HOST_PORT" "API Host" >/dev/null 2>&1 || true
         exit 0
     }
     trap cleanup_background TERM INT HUP EXIT
@@ -1983,6 +2095,8 @@ cleanup_on_exit() {
     trap - EXIT
     stop_autoheal
     stop_bridge_runtime >/dev/null 2>&1 || true
+    pkill -9 -f "api_host.py" 2>/dev/null || true
+    pkill -9 -f "devtunnel host ${API_HOST_TUNNEL}" 2>/dev/null || true
     pkill -9 -f "cursor_responses_shim.py" 2>/dev/null || true
     pkill -9 -f "agentrouter-proxy" 2>/dev/null || true
     pkill -9 -f "9router" 2>/dev/null || true
@@ -1990,6 +2104,7 @@ cleanup_on_exit() {
     stop_port_force "$PROXY_PORT" "AgentRouter Proxy" >/dev/null 2>&1 || true
     stop_port_force "$XINGCHI_PROXY_PORT" "Xingchi Compatibility Proxy" >/dev/null 2>&1 || true
     stop_port_force "$ROUTER_PORT" "9Router" >/dev/null 2>&1 || true
+    stop_port_force "$API_HOST_PORT" "API Host" >/dev/null 2>&1 || true
     exit "$code"
 }
 trap cleanup_on_exit EXIT

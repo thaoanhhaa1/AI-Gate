@@ -429,6 +429,17 @@ class ShimHandler(BaseHTTPRequestHandler):
             log(f"responses passthrough model={model}")
             self._proxy(raw)
             return
+        if model.rsplit("/", 1)[-1].strip().lower() == "gpt-6.1-sol":
+            tuned_body = dict(body)
+            reasoning = tuned_body.get("reasoning")
+            tuned_body["reasoning"] = {
+                **(reasoning if isinstance(reasoning, dict) else {}),
+                "effort": "none",
+            }
+            tuned_raw = json.dumps(tuned_body, separators=(",", ":")).encode("utf-8")
+            log(f"responses reasoning override model={model} effort=none")
+            self._proxy(tuned_raw)
+            return
 
         want_stream = bool(body["stream"]) if "stream" in body else True
         messages = input_to_messages(body)

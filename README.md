@@ -36,8 +36,59 @@ A native macOS AI infrastructure control center.
 - Closing the main window leaves the menu-bar app alive.
 - Quit AI Stack stops managed services (and resets Funnel).
 
+## API Host (DevTunnel)
+- `Overview → API Host` is an independent on/off service.
+- When enabled, AI Gate runs a local API on `127.0.0.1:8330` and exposes it through
+  Microsoft devtunnel (tunnel id `ai-gate-api-host`).
+- Requires `devtunnel` and a one-time `devtunnel user login`.
+- Microsoft devtunnel allows 10 tunnels per user. If the limit is full, delete an
+  unused tunnel before enabling API Host.
+- Every request needs `Authorization: Bearer <token>`; copy the token from the
+  `API Host` menu. The token is stored in
+  `~/Library/Application Support/AI Stack/api-host-token`.
+
+Endpoints:
+```text
+GET    /v1/providers?q=
+
+POST   /v1/providers/models
+       {"provider":"<alias>","model":"<model-id>","name":"optional","type":"llm"}
+DELETE /v1/providers/models?provider=<alias>&model=<model-id>
+
+POST   /v1/combos/models
+       {"combo":"my-combo","model":"<model-id>"}
+DELETE /v1/combos/models?combo=my-combo&model=<model-id>
+GET    /v1/combos/models?combo=my-combo
+GET    /health
+```
+
+Google Apps Script client: `Assets/AIGateApi.gs` — copy into a new Apps Script
+project, set `AI_GATE_BASE_URL` + `AI_GATE_API_TOKEN` in Script properties, then
+use `findProvider`, `listProviders`, `addProviderModel`, `removeProviderModel`,
+`addComboModel`, `removeComboModel`, `listComboModels`.
+
+Update log/replay:
+- `createUpdateLogSpreadsheet()` tạo Google Sheet log, hoặc
+  `configureUpdateLog('<spreadsheet id hoặc url>')`.
+- Các hàm thêm/xoá model tự ghi log vào sheet (kể cả lỗi).
+- `listUpdates(limit)` xem log gần nhất.
+- `replayUpdates({ onlyFailed, dryRun, startRow })` chạy lại update đã log.
+
 ## Build
 Run `Install-AI-Stack.command` on macOS. The installer builds a fresh app and copies it to `/Applications`.
+
+## Windows app
+Bản Windows dùng Tauri 2 + React, nằm trong `windows/`.
+
+```powershell
+cd windows
+npm install
+npm run tauri:dev
+npm run tauri:build
+```
+
+Hoặc dùng GitHub Actions: `.github/workflows/build-windows.yml` (Windows installer
+được build trên `windows-latest`).
 
 
 ### Window lifecycle
